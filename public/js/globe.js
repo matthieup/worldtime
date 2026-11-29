@@ -155,7 +155,7 @@ export class Globe {
 
     this.showRing = true;
     this.showNight = true;
-    this.autoRotate = false;
+    this.autoRotate = true;
     this.autoRotateSpeed = 2.4; // degrees per second
 
     this.dpr = 1;

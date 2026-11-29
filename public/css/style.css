@@ -378,6 +378,18 @@ body {
   padding-top: 10px;
 }
 
+.panel-foot .source {
+  display: inline-block;
+  margin-top: 6px;
+  color: var(--blue);
+  text-decoration: none;
+}
+
+.panel-foot .source:hover,
+.panel-foot .source:focus-visible {
+  text-decoration: underline;
+}
+
 kbd {
   font-family: var(--mono);
   font-size: 11px;
