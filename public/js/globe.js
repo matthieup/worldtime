@@ -11,7 +11,8 @@ const CLIP_R = Math.PI / 2; // visible hemisphere, in the equidistant plane
 const MAX_STEP = 2.2 * DEG; // ring densification step
 const ARC_STEP = 2.2 * DEG; // horizon-arc sampling step
 const TWILIGHT = 0.115; // sun-elevation blend width (~6.6 degrees)
-const NIGHT_SIZE = 320; // day/night overlay resolution
+const NIGHT_SIZE = 320; // day/night overlay and city-lights buffer resolution
+const LIGHT_RGB = [255, 198, 126]; // sodium-vapour warm
 
 const COLORS = {
   land: '#3e7a5b',
@@ -117,6 +118,23 @@ function boundingCap(rings) {
   return [cx, cy, cz, worst];
 }
 
+/** Pre-blurred radial sprite: the crisp core of a city's glow, drawn additively. */
+function glowSprite() {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  g.addColorStop(0, 'rgba(255,240,204,1)');
+  g.addColorStop(0.16, 'rgba(255,214,150,0.72)');
+  g.addColorStop(0.42, 'rgba(255,180,96,0.24)');
+  g.addColorStop(0.72, 'rgba(255,150,60,0.06)');
+  g.addColorStop(1, 'rgba(255,140,50,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  return canvas;
+}
+
 export class Globe {
   constructor(canvas, opts = {}) {
     this.canvas = canvas;
@@ -159,6 +177,22 @@ export class Globe {
     this.nightCtx = this.night.getContext('2d');
     this.nightImage = this.nightCtx.createImageData(NIGHT_SIZE, NIGHT_SIZE);
 
+    this.showLights = true;
+    this.lights = null; // { levels: [{ data: Uint8ClampedArray, w, h }] }
+    this.lightsCanvas = document.createElement('canvas');
+    this.lightsCanvas.width = NIGHT_SIZE;
+    this.lightsCanvas.height = NIGHT_SIZE;
+    this.lightsCtx = this.lightsCanvas.getContext('2d');
+    this.lightsImage = this.lightsCtx.createImageData(NIGHT_SIZE, NIGHT_SIZE);
+    this.bloomCanvas = document.createElement('canvas');
+    this.bloomCanvas.width = NIGHT_SIZE >> 2;
+    this.bloomCanvas.height = NIGHT_SIZE >> 2;
+    // Scratch for reading the exponent bits of a float (the mip level pick).
+    this.lightsExp = new Float32Array(1);
+    this.lightsBits = new Int32Array(this.lightsExp.buffer);
+    this.bloomCtx = this.bloomCanvas.getContext('2d');
+    this.sprite = glowSprite();
+
     this._bind();
     this.resize();
     this._loop = this._loop.bind(this);
@@ -194,6 +228,38 @@ export class Globe {
       _label: '',
       _labelAt: -1,
     }));
+    this.dirty = true;
+  }
+
+  /**
+   * Night-lights texture: RGBA pixels of an equirectangular greyscale image,
+   * row 0 = 90N. Reduced to one luma byte per texel and box-averaged down to
+   * 32x16, so a pixel near the limb or the pole — where one screen pixel covers
+   * hundreds of texels — reads a coarse level instead of aliasing into spokes.
+   */
+  setLights(rgba, width, height) {
+    const base = new Uint8ClampedArray(width * height);
+    for (let i = 0, p = 0; i < base.length; i++, p += 4) {
+      base[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+    }
+    const levels = [{ data: base, w: width, h: height }];
+    let cur = levels[0];
+    while (levels.length < 8 && cur.w > 32) {
+      const w = cur.w >> 1;
+      const h = cur.h >> 1;
+      const out = new Uint8ClampedArray(w * h);
+      for (let y = 0; y < h; y++) {
+        const row = y * 2 * cur.w;
+        const next = row + cur.w;
+        for (let x = 0; x < w; x++) {
+          const s = x * 2;
+          out[y * w + x] = (cur.data[row + s] + cur.data[row + s + 1] + cur.data[next + s] + cur.data[next + s + 1] + 2) >> 2;
+        }
+      }
+      cur = { data: out, w, h };
+      levels.push(cur);
+    }
+    this.lights = { levels };
     this.dirty = true;
   }
 
@@ -659,37 +725,14 @@ export class Globe {
       ctx.fill();
     }
 
-    // --- night side
+    // --- night side, and the city lights that ride on it
     if (this.showNight) {
-      const A = b.vx * sunV[0] + b.vy * sunV[1] + b.vz * sunV[2];
-      const B = b.rx * sunV[0] + b.ry * sunV[1] + b.rz * sunV[2];
-      const C = b.ux * sunV[0] + b.uy * sunV[1] + b.uz * sunV[2];
-      const data = this.nightImage.data;
-      const S = NIGHT_SIZE;
-      let p = 0;
-      for (let py = 0; py < S; py++) {
-        const v = ((py + 0.5) / S) * 2 - 1;
-        for (let px = 0; px < S; px++, p += 4) {
-          const u = ((px + 0.5) / S) * 2 - 1;
-          const rho2 = u * u + v * v;
-          if (rho2 >= 1) continue;
-          const dot = A * Math.sqrt(1 - rho2) + u * B - v * C;
-          let x = (dot + TWILIGHT) / (2 * TWILIGHT);
-          x = x < 0 ? 0 : x > 1 ? 1 : x;
-          const alpha = (1 - x * x * (3 - 2 * x)) * 0.84;
-          if (alpha <= 0.002) {
-            data[p + 3] = 0; // the buffer is reused, so daylit pixels must clear
-            continue;
-          }
-          data[p] = 4;
-          data[p + 1] = 9;
-          data[p + 2] = 22;
-          data[p + 3] = (alpha * 255) | 0;
-        }
-      }
-      this.nightCtx.putImageData(this.nightImage, 0, 0);
+      const withLights = this.showLights && this.lights !== null;
+      this._drawNight(b, sunV, withLights);
       ctx.drawImage(this.night, this.cx - this.R, this.cy - this.R, this.R * 2, this.R * 2);
+      if (withLights) this._compositeLights();
     }
+    if (this.showNight && this.showLights) this._drawCityLights(b, sunV);
 
     // --- country highlight
     if (this.selectedCountryId) {
@@ -771,6 +814,137 @@ export class Globe {
         ctx.fillText(String(h).padStart(2, '0'), this.cx + dirX * this.R * 1.095, this.cy + dirY * this.R * 1.095);
       }
     }
+  }
+
+  /**
+   * One pass over the disc fills the night overlay and, when the lights texture
+   * is loaded, the city-lights buffer: both need the same sun elevation at the
+   * same pixel, so the projection is worked out once. The lights are the
+   * satellite radiance of the cities at that lat/lon, faded by the same
+   * terminator curve as the overlay.
+   */
+  _drawNight(b, sunV, withLights) {
+    const levels = withLights ? this.lights.levels : null;
+    const data = this.nightImage.data;
+    const out = withLights ? this.lightsImage.data : null;
+    if (out) out.fill(0); // reused buffer: yesterday's glow must go
+    const S = NIGHT_SIZE;
+    const A = b.vx * sunV[0] + b.vy * sunV[1] + b.vz * sunV[2];
+    const B = b.rx * sunV[0] + b.ry * sunV[1] + b.rz * sunV[2];
+    const C = b.ux * sunV[0] + b.uy * sunV[1] + b.uz * sunV[2];
+    // One buffer pixel covers `(180/S) / z` degrees, and near the pole
+    // `1/cos(lat)` times that in longitude, so the coarsest level that keeps
+    // the footprint near one texel is read. Choosing it is a log2 of a
+    // reciprocal, which the exponent of the float gives for free.
+    const levelBias = withLights ? Math.log2(levels[0].w / (2 * S * Math.max(this.zoom, 0.5))) - 0.35 : 0;
+    const maxLevel = withLights ? levels.length - 1 : 0;
+    const exp = this.lightsExp;
+    const bits = this.lightsBits;
+    let p = 0;
+    for (let py = 0; py < S; py++) {
+      const v = ((py + 0.5) / S) * 2 - 1;
+      for (let px = 0; px < S; px++, p += 4) {
+        const u = ((px + 0.5) / S) * 2 - 1;
+        const rho2 = u * u + v * v;
+        if (rho2 >= 1) continue;
+        const z = Math.sqrt(1 - rho2);
+        const dot = A * z + u * B - v * C;
+        let x = (dot + TWILIGHT) / (2 * TWILIGHT);
+        x = x < 0 ? 0 : x > 1 ? 1 : x;
+        const night = 1 - x * x * (3 - 2 * x);
+        if (night <= 0.002) {
+          data[p + 3] = 0; // the buffer is reused, so daylit pixels must clear
+          continue;
+        }
+        data[p] = 4;
+        data[p + 1] = 9;
+        data[p + 2] = 22;
+        data[p + 3] = night * 0.84 * 255;
+        if (out === null || night < 0.02) continue;
+        const wx = z * b.vx + u * b.rx - v * b.ux;
+        const wy = z * b.vy + u * b.ry - v * b.uy;
+        const wz = z * b.vz + u * b.rz - v * b.uz;
+        const clamped = wz > 1 ? 1 : wz < -1 ? -1 : wz;
+        const lat = Math.asin(clamped);
+        const lon = Math.atan2(wy, wx);
+        const cosLat = Math.max(Math.sqrt(Math.max(0, 1 - clamped * clamped)), 0.03);
+        exp[0] = z * cosLat;
+        const lvl = levelBias - ((bits[0] >>> 23) - 127);
+        const level = lvl <= 0 ? 0 : lvl >= maxLevel ? maxLevel : lvl | 0;
+        const t = levels[level];
+        const fx = Math.min(t.w - 1.001, Math.max(0, (lon + Math.PI) * (t.w / (2 * Math.PI))));
+        const fy = Math.min(t.h - 1.001, Math.max(0, (Math.PI / 2 - lat) * (t.h / Math.PI)));
+        const x0 = fx | 0;
+        const y0 = fy | 0;
+        const x1 = x0 + 1 >= t.w ? 0 : x0 + 1;
+        const y1 = y0 + 1 >= t.h ? t.h - 1 : y0 + 1;
+        const ax = fx - x0;
+        const ay = fy - y0;
+        const tex = t.data;
+        const row0 = y0 * t.w;
+        const row1 = y1 * t.w;
+        const top = tex[row0 + x0] * (1 - ax) + tex[row0 + x1] * ax;
+        const bottom = tex[row1 + x0] * (1 - ax) + tex[row1 + x1] * ax;
+        const lum = top * (1 - ay) + bottom * ay;
+        // A Lambertian patch drops off as the view angle steepens, which is
+        // also what keeps the horizon — where one pixel covers whole provinces
+        // — from glowing.
+        const alpha = (lum / 255) * night * z;
+        if (alpha < 0.012) continue;
+        out[p] = LIGHT_RGB[0];
+        out[p + 1] = LIGHT_RGB[1];
+        out[p + 2] = LIGHT_RGB[2];
+        out[p + 3] = alpha * 255;
+      }
+    }
+    this.nightCtx.putImageData(this.nightImage, 0, 0);
+    if (out) this.lightsCtx.putImageData(this.lightsImage, 0, 0);
+  }
+
+  /** Additive pass: the sampled field plus a downscaled copy as cheap bloom. */
+  _compositeLights() {
+    const ctx = this.ctx;
+    const x = this.cx - this.R;
+    const y = this.cy - this.R;
+    const d = this.R * 2;
+    const bw = this.bloomCanvas.width;
+    const bh = this.bloomCanvas.height;
+    this.bloomCtx.clearRect(0, 0, bw, bh);
+    this.bloomCtx.drawImage(this.lightsCanvas, 0, 0, bw, bh);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.7;
+    ctx.drawImage(this.bloomCanvas, x, y, d, d);
+    ctx.globalAlpha = 0.95;
+    ctx.drawImage(this.lightsCanvas, x, y, d, d);
+    ctx.restore();
+  }
+
+  /**
+   * Crisp cores: one additive sprite per marker, sized by population, so the
+   * texture's coarse glow still reads as individual cities when zoomed in.
+   */
+  _drawCityLights(b, sunV) {
+    const ctx = this.ctx;
+    const zoom = Math.min(this.zoom, 1.9) ** 0.6;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const m of this.markers) {
+      const v = m.v;
+      const view = v[0] * b.vx + v[1] * b.vy + v[2] * b.vz;
+      if (view < 0.12) continue; // over the horizon, or edge-on
+      const dot = v[0] * sunV[0] + v[1] * sunV[1] + v[2] * sunV[2];
+      let x = (dot + TWILIGHT) / (2 * TWILIGHT);
+      x = x < 0 ? 0 : x > 1 ? 1 : x;
+      const night = 1 - x * x * (3 - 2 * x);
+      if (night < 0.03) continue;
+      const p = this._project(v);
+      if (!p) continue;
+      const r = (1.2 + 6 * (m.pop / 1e7) ** 0.35) * zoom;
+      ctx.globalAlpha = night * view * 0.55;
+      ctx.drawImage(this.sprite, p[0] - r, p[1] - r, r * 2, r * 2);
+    }
+    ctx.restore();
   }
 
   _drawMarkers(now) {

@@ -516,6 +516,11 @@ kbd {
   box-shadow: 0 0 0 1px rgba(140, 175, 235, 0.5) inset;
 }
 
+.swatch.lights {
+  background: #ffc47e;
+  box-shadow: 0 0 0 3px rgba(255, 186, 110, 0.22);
+}
+
 .loading {
   position: absolute;
   inset: 0;

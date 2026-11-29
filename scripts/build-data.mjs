@@ -19,6 +19,10 @@ const SOURCES = {
     'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_admin_0_countries.geojson',
   cities: 'https://download.geonames.org/export/dump/cities15000.zip',
   admin1: 'https://download.geonames.org/export/dump/admin1CodesASCII.txt',
+  lights:
+    'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0' +
+    '&LAYERS=VIIRS_CityLights_2012&CRS=EPSG:4326&BBOX=-90,-180,90,180' +
+    '&WIDTH=2048&HEIGHT=1024&FORMAT=image/png&TIME=2012-01-01',
 };
 
 const EXTRA_ALIASES = {
@@ -361,6 +365,196 @@ async function buildCities(nameByCode) {
   return { cities, markers };
 }
 
+// ------------------------------------------------------------------- lights
+
+// Night-lights texture: VIIRS "Earth at Night" radiance, multiplied by a splat
+// of the city index so the glow follows the same populations the search uses.
+// Written as an 8-bit greyscale PNG; the globe samples it on the night side.
+const LIGHTS_W = 2048;
+const LIGHTS_H = 1024;
+
+function decodePng(buf) {
+  if (buf.readUInt32BE(0) !== 0x89504e47) throw new Error('not a PNG');
+  let p = 8;
+  let w = 0;
+  let h = 0;
+  let depth = 0;
+  let colorType = 0;
+  const idat = [];
+  while (p < buf.length) {
+    const len = buf.readUInt32BE(p);
+    const tag = buf.toString('ascii', p + 4, p + 8);
+    const data = buf.subarray(p + 8, p + 8 + len);
+    if (tag === 'IHDR') {
+      w = data.readUInt32BE(0);
+      h = data.readUInt32BE(4);
+      depth = data[8];
+      colorType = data[9];
+      if (data[12] !== 0) throw new Error('interlaced PNG unsupported');
+    } else if (tag === 'IDAT') idat.push(data);
+    else if (tag === 'IEND') break;
+    p += 12 + len;
+  }
+  const channels = { 0: 1, 2: 3, 4: 2, 6: 4 }[colorType];
+  if (depth !== 8 || !channels) throw new Error(`PNG depth ${depth} type ${colorType} unsupported`);
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = w * channels;
+  const out = Buffer.alloc(w * h * channels);
+  let prev = Buffer.alloc(stride);
+  for (let y = 0; y < h; y++) {
+    const filter = raw[y * (stride + 1)];
+    const line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
+    const cur = out.subarray(y * stride, (y + 1) * stride);
+    for (let x = 0; x < stride; x++) {
+      const a = x >= channels ? cur[x - channels] : 0;
+      const b = prev[x];
+      const c = x >= channels ? prev[x - channels] : 0;
+      let v = line[x];
+      if (filter === 1) v += a;
+      else if (filter === 2) v += b;
+      else if (filter === 3) v += (a + b) >> 1;
+      else if (filter === 4) {
+        const guess = a + b - c;
+        const pa = Math.abs(guess - a);
+        const pb = Math.abs(guess - b);
+        const pc = Math.abs(guess - c);
+        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      } else if (filter !== 0) throw new Error(`PNG filter ${filter}`);
+      cur[x] = v & 255;
+    }
+    prev = cur;
+  }
+  return { w, h, channels, data: out };
+}
+
+const crcTable = new Int32Array(256).map((_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c;
+});
+
+function pngChunk(tag, data) {
+  const body = Buffer.concat([Buffer.from(tag, 'ascii'), data]);
+  let c = -1;
+  for (let i = 0; i < body.length; i++) c = crcTable[(c ^ body[i]) & 255] ^ (c >>> 8);
+  const buf = Buffer.alloc(12 + data.length);
+  buf.writeUInt32BE(data.length, 0);
+  body.copy(buf, 4);
+  buf.writeUInt32BE((c ^ -1) >>> 0, 8 + data.length);
+  return buf;
+}
+
+function encodeGrayPng(bytes, w, h) {
+  const rows = Buffer.alloc(h * (w + 1));
+  for (let y = 0; y < h; y++) bytes.copy(rows, y * (w + 1) + 1, y * w, (y + 1) * w);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 0; // greyscale
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(rows, { level: 9 })),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+/** Value below which `share` of the positive entries fall. */
+function percentile(arr, max, share) {
+  const BINS = 4096;
+  const hist = new Uint32Array(BINS);
+  let n = 0;
+  for (let i = 0; i < arr.length; i++) {
+    const v = arr[i];
+    if (!(v > 0)) continue;
+    n++;
+    hist[Math.min(BINS - 1, ((v / max) * (BINS - 1)) | 0)]++;
+  }
+  if (!n) return max;
+  let acc = 0;
+  for (let i = 0; i < BINS; i++) {
+    acc += hist[i];
+    if (acc >= n * share) return ((i + 0.5) / BINS) * max;
+  }
+  return max;
+}
+
+/** Hermite blend of 0..1 between `a` and `b` (a < b). */
+function smoothstep(a, b, v) {
+  const t = Math.min(1, Math.max(0, (v - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+}
+
+async function buildLights(cities) {
+  const png = decodePng(await download('city-lights.png', SOURCES.lights));
+  if (png.w !== LIGHTS_W || png.h !== LIGHTS_H) {
+    throw new Error(`lights source is ${png.w}x${png.h}, expected ${LIGHTS_W}x${LIGHTS_H}`);
+  }
+
+  const n = LIGHTS_W * LIGHTS_H;
+  const radiance = new Float32Array(n);
+  let maxRadiance = 0;
+  for (let i = 0, p = 0; i < n; i++, p += png.channels) {
+    const v =
+      (0.2126 * png.data[p] + 0.7152 * png.data[p + 1] + 0.0722 * png.data[p + 2]) / 255;
+    radiance[i] = v;
+    if (v > maxRadiance) maxRadiance = v;
+  }
+
+  // Population splat: one Gaussian per city, width and amplitude from pop.
+  const population = new Float32Array(n);
+  const pxPerDeg = LIGHTS_W / 360;
+  const pyPerDeg = LIGHTS_H / 180;
+  for (const c of cities) {
+    const millions = c.pop / 1e6;
+    const amplitude = millions ** 0.42;
+    const sigma = Math.min(2.5, Math.max(0.12, 0.18 * millions ** 0.22));
+    const sigmaLon = sigma / Math.max(Math.cos((c.lat * Math.PI) / 180), 0.15);
+    const cx = ((c.lon + 180) / 360) * LIGHTS_W;
+    const cy = ((90 - c.lat) / 180) * LIGHTS_H;
+    const rx = Math.ceil(sigmaLon * pxPerDeg * 3);
+    const ry = Math.ceil(sigma * pyPerDeg * 3);
+    const sx = 2 * (sigmaLon * pxPerDeg) ** 2;
+    const sy = 2 * (sigma * pyPerDeg) ** 2;
+    for (let dy = -ry; dy <= ry; dy++) {
+      const y = Math.round(cy + dy);
+      if (y < 0 || y >= LIGHTS_H) continue;
+      const ey = Math.exp(-(dy * dy) / sy);
+      for (let dx = -rx; dx <= rx; dx++) {
+        let x = Math.round(cx + dx) % LIGHTS_W;
+        if (x < 0) x += LIGHTS_W;
+        population[y * LIGHTS_W + x] += amplitude * Math.exp(-(dx * dx) / sx) * ey;
+      }
+    }
+  }
+
+  let maxPopulation = 0;
+  for (let i = 0; i < n; i++) if (population[i] > maxPopulation) maxPopulation = population[i];
+
+  // Satellite radiance gives the shape of the glow; the population splat keeps
+  // terrain albedo out and pushes dense cities brighter than empty coastline.
+  const RADIANCE_FLOOR = 0.055;
+  const radianceRef = percentile(radiance, maxRadiance, 0.995);
+  const populationRef = percentile(population, maxPopulation, 0.995);
+  const out = Buffer.alloc(n);
+  for (let y = 0; y < LIGHTS_H; y++) {
+    // Equirect rows near the poles stretch one texel over a whole ring of the
+    // globe, so ice and shipping lanes there turn into rings. Cities do not
+    // live above 66 deg, and the sprite layer draws the ones that do.
+    const lat = 90 - ((y + 0.5) / LIGHTS_H) * 180;
+    const polar = 1 - 0.85 * smoothstep(66, 80, Math.abs(lat));
+    for (let x = 0; x < LIGHTS_W; x++) {
+      const i = y * LIGHTS_W + x;
+      const base = Math.max(0, (radiance[i] - RADIANCE_FLOOR) / (radianceRef - RADIANCE_FLOOR));
+      const gain = 0.04 + 1.5 * Math.min(1, population[i] / populationRef);
+      out[i] = Math.round(255 * polar * Math.min(1, base ** 1.25 * gain) ** 0.9);
+    }
+  }
+
+  await fs.writeFile(path.join(publicDataDir, 'city-lights.png'), encodeGrayPng(out, LIGHTS_W, LIGHTS_H));
+}
+
 async function main() {
   await fs.mkdir(dataDir, { recursive: true });
   await fs.mkdir(publicDataDir, { recursive: true });
@@ -437,12 +631,16 @@ async function main() {
     }),
   );
 
+  process.stdout.write('lights\n');
+  await buildLights(cities);
+
   const size = async (p) => `${((await fs.stat(p)).size / 1024).toFixed(0)} KiB`;
   process.stdout.write(
     `\n${countries.length} countries, ${cities.length} cities, ${markers.length} markers\n` +
       `  public/data/countries.json     ${await size(path.join(publicDataDir, 'countries.json'))}\n` +
       `  public/data/markers.json       ${await size(path.join(publicDataDir, 'markers.json'))}\n` +
       `  public/data/cities-index.json  ${await size(path.join(publicDataDir, 'cities-index.json'))}\n` +
+      `  public/data/city-lights.png    ${await size(path.join(publicDataDir, 'city-lights.png'))}\n` +
       `  data/cities.json               ${await size(path.join(dataDir, 'cities.json'))}\n`,
   );
 }

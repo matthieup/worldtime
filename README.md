@@ -11,6 +11,9 @@ its clocks.
 - **Search a city or a country.** 34 000 cities and every country and territory.
   Picking a city spins the globe to it and shows a clock; picking a country
   highlights its borders and lists every time zone it keeps, ordered by offset.
+- **See the city lights.** The night side glows where the cities are: satellite
+  night radiance, brightened where the population index is dense, with one
+  additive sprite per city for the cores. Spins and zooms with the globe.
 
 No runtime dependencies — Node's standard library serves the site, and the
 globe is drawn with plain Canvas 2D.
@@ -30,13 +33,15 @@ above is all you need. To rebuild them from source (requires network access):
 npm run build-data
 ```
 
-That downloads Natural Earth and GeoNames into `.cache/` and regenerates:
+That downloads Natural Earth, GeoNames and the NASA night-lights raster into
+`.cache/` and regenerates:
 
 | file | contents |
 | --- | --- |
 | `public/data/countries.json` | country outlines, centroids, search aliases |
 | `public/data/markers.json` | city dots for the globe (population ≥ 1M, or a capital) |
 | `public/data/cities-index.json` | city rows the Cloudflare Worker searches (served as an asset) |
+| `public/data/city-lights.png` | greyscale night-lights texture the globe samples |
 | `data/cities.json` | full city index used by the local Node server (server-side only) |
 
 ## Deploying
@@ -73,6 +78,16 @@ reduces to `A·√(1-ρ²) + u·B − v·C` — no trigonometry per pixel — wh
 terminator live at 60 fps while dragging. The sub-solar point itself is a
 low-precision solar ephemeris (accurate to ~0.02°).
 
+City lights ride on that same pass — same pixel loop, same sun elevation, so
+they cost one extra texture read. The texture is VIIRS night radiance multiplied
+by a Gaussian splat of the city index, read through a box-averaged pyramid down
+to 32×16 texels; the level is chosen from the pixel's footprint (which blows up
+towards the limb and again towards the poles, where `1/cos(lat)` stacks on top),
+so those regions average instead of aliasing into spokes. The contribution is
+scaled by the cosine of the view angle — a Lambertian patch, and what keeps the
+horizon dark. Crisp cores come from one additive sprite per marker, sized by
+population.
+
 Times are rendered with `Intl.DateTimeFormat` against each location's IANA zone,
 so daylight saving is handled by the platform's time-zone database.
 
@@ -89,6 +104,8 @@ so daylight saving is handled by the platform's time-zone database.
   admin-0 (public domain).
 - Cities, coordinates, time zones and population:
   [GeoNames](https://www.geonames.org/) `cities15000` (CC BY 4.0).
+- Night lights: [NASA GIBS](https://gibs.earthdata.nasa.gov/) `VIIRS_CityLights_2012`
+  (public domain).
 
 ## Layout
 

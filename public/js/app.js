@@ -54,6 +54,26 @@ try {
   loadingEl.textContent = `Could not load globe data (${err.message}). Run \`npm run build-data\`.`;
 }
 
+// City lights are optional: a missing texture just leaves the night side dark.
+loadCityLights();
+
+async function loadCityLights() {
+  try {
+    const res = await fetch('/data/city-lights.png');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const bitmap = await createImageBitmap(await res.blob());
+    const scratch = document.createElement('canvas');
+    scratch.width = bitmap.width;
+    scratch.height = bitmap.height;
+    const ctx = scratch.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bitmap, 0, 0);
+    const { data } = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+    globe.setLights(data, bitmap.width, bitmap.height);
+  } catch (err) {
+    console.warn(`city lights unavailable (${err.message})`);
+  }
+}
+
 // ------------------------------------------------------------------ search
 
 let searchTimer = 0;
@@ -385,6 +405,10 @@ bindToggle('#btn-auto', () => globe.autoRotate, (v) => {
 });
 bindToggle('#btn-night', () => globe.showNight, (v) => {
   globe.showNight = v;
+  globe.dirty = true;
+});
+bindToggle('#btn-lights', () => globe.showLights, (v) => {
+  globe.showLights = v;
   globe.dirty = true;
 });
 bindToggle('#btn-ring', () => globe.showRing, (v) => {
