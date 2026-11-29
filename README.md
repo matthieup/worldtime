@@ -45,9 +45,12 @@ view, which maps the whole sphere without mirroring — so the visible hemispher
 is exactly the disc of radius π/2, and clipping a country outline against the
 horizon is a circle clip. The clipped ring is then re-mapped to **orthographic**
 screen coordinates, so the result reads as a sphere rather than a fisheye, and
-the pieces cut off by the horizon are closed along the limb with arcs (the side
-is chosen by testing the arc's midpoint against the original ring, so borders
-that wrap behind the globe still close the right way).
+the pieces cut off by the horizon are closed along the limb with arcs — each
+candidate arc is tested by sampling its midpoint against the original ring, and
+a tie goes to the shorter arc. (A country that merely grazes the horizon runs
+almost parallel to it, so neither midpoint lands reliably inside; taking the
+long way round there would draw a ring enclosing the whole globe, which under
+the even-odd fill rule punches every other country out of it.)
 
 Day and night come from a per-pixel pass over a small offscreen buffer. Because
 the sub-solar direction is fixed for the frame, the sun's elevation at a pixel

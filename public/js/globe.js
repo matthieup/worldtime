@@ -34,6 +34,7 @@ const OX = [];
 const OY = [];
 const OF = [];
 
+/** Ray-cast point-in-polygon over a ring of plain coordinate arrays. */
 function pointInRing(x, y, rx, ry, n) {
   let inside = false;
   for (let i = 0, j = n - 1; i < n; j = i++) {
@@ -413,8 +414,12 @@ export class Globe {
   /**
    * Trace one ring onto the current path. The ring arrives as a flat list of
    * unit vectors; returns false when nothing of it is on the visible side.
+   *
+   * The ring is projected into the equidistant plane, where the visible
+   * hemisphere is the disc of radius CLIP_R, and clipped against that disc.
+   * Spans cut off by the horizon are closed with arcs along it — see _arc.
    */
-  _traceRing(ring, ctx, mayEnclose = false) {
+  _traceRing(ring, ctx) {
     const b = this._basis;
     const n = ring.length / 3;
     if (n < 3) return false;
@@ -442,16 +447,7 @@ export class Globe {
       AY.push(Y);
       if (d > 0) visible++;
     }
-    if (!visible) {
-      // Whole ring past the horizon — unless it wraps the visible hemisphere,
-      // which happens when the view centre sits inside a very large country.
-      if (mayEnclose && pointInRing(0, 0, AX, AY, n)) {
-        ctx.moveTo(this.cx + this.R, this.cy);
-        ctx.arc(this.cx, this.cy, this.R, 0, Math.PI * 2);
-        return true;
-      }
-      return false;
-    }
+    if (!visible) return false;
 
     // Clip against the visible-hemisphere disc.
     OX.length = 0;
@@ -521,15 +517,27 @@ export class Globe {
     return [this.cx + X * k, this.cy - Y * k];
   }
 
-  /** Sample the horizon between two limb points, on the side the ring covers. */
+  /**
+   * Sample the horizon between two limb points, taking the side the ring
+   * actually covers (tested at the midpoint of each candidate arc).
+   *
+   * A country that only grazes the horizon has no reliable interior to test —
+   * its boundary runs almost parallel to the horizon, so both midpoints can
+   * land on the same side. There the shorter arc is the only sane answer:
+   * taking the long way round draws a ring enclosing the entire globe, which
+   * under the even-odd fill rule punches every other country out of it.
+   */
   _arc(outX, outY, x1, y1, x2, y2, rx, ry, n) {
+    const TAU = Math.PI * 2;
     const a1 = Math.atan2(y1, x1);
     const a2 = Math.atan2(y2, x2);
-    let ccw = a2 - a1;
-    while (ccw < 0) ccw += Math.PI * 2;
-    const mid = a1 + ccw / 2;
-    const inside = pointInRing(Math.cos(mid) * CLIP_R, Math.sin(mid) * CLIP_R, rx, ry, n);
-    const sweep = inside ? ccw : ccw - Math.PI * 2;
+    let delta = a2 - a1;
+    delta = (((delta + Math.PI) % TAU) + TAU) % TAU - Math.PI;
+    const ccw = delta < 0 ? delta + TAU : delta;
+    const cw = delta > 0 ? delta - TAU : delta;
+    const ccwIn = pointInRing(Math.cos(a1 + ccw / 2) * CLIP_R, Math.sin(a1 + ccw / 2) * CLIP_R, rx, ry, n);
+    const cwIn = pointInRing(Math.cos(a1 + cw / 2) * CLIP_R, Math.sin(a1 + cw / 2) * CLIP_R, rx, ry, n);
+    const sweep = ccwIn !== cwIn ? (ccwIn ? ccw : cw) : Math.abs(ccw) <= Math.abs(cw) ? ccw : cw;
     const steps = Math.max(2, Math.ceil(Math.abs(sweep) / ARC_STEP));
     for (let k = 1; k < steps; k++) {
       const a = a1 + (sweep * k) / steps;
@@ -622,14 +630,13 @@ export class Globe {
     const landPath = new Path2D();
     for (const country of this.countries) {
       for (const poly of country._polys) {
-        let mayEnclose = false;
         if (poly.cap) {
           const c = poly.cap;
-          mayEnclose = c[3] >= Math.PI / 2;
-          const threshold = mayEnclose ? -1 : -Math.sin(c[3]);
+          // Cap radius >= pi/2 means the shape can reach anywhere.
+          const threshold = c[3] >= Math.PI / 2 ? -1 : -Math.sin(c[3]);
           if (c[0] * b.vx + c[1] * b.vy + c[2] * b.vz < threshold) continue;
         }
-        for (const ring of poly.rings) this._traceRing(ring, landPath, mayEnclose);
+        for (const ring of poly.rings) this._traceRing(ring, landPath);
       }
     }
     ctx.fillStyle = COLORS.land;
@@ -691,8 +698,7 @@ export class Globe {
         const path = new Path2D();
         let any = false;
         for (const poly of country._polys) {
-          const mayEnclose = !!poly.cap && poly.cap[3] >= Math.PI / 2;
-          for (const ring of poly.rings) if (this._traceRing(ring, path, mayEnclose)) any = true;
+          for (const ring of poly.rings) if (this._traceRing(ring, path)) any = true;
         }
         if (any) {
           ctx.fillStyle = 'rgba(255,194,71,0.34)';
