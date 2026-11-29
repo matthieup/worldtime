@@ -1,0 +1,430 @@
+#!/usr/bin/env node
+// Builds the datasets the site needs from public sources:
+//   Natural Earth 1:110m country polygons -> public/data/countries.json
+//   GeoNames cities15000                   -> data/cities.json (server search index)
+//                                          -> public/data/markers.json (globe dots)
+// Downloads are cached in .cache/ so re-runs are offline.
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const cacheDir = path.join(root, '.cache');
+const dataDir = path.join(root, 'data');
+const publicDataDir = path.join(root, 'public', 'data');
+
+const SOURCES = {
+  countries:
+    'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_admin_0_countries.geojson',
+  cities: 'https://download.geonames.org/export/dump/cities15000.zip',
+  admin1: 'https://download.geonames.org/export/dump/admin1CodesASCII.txt',
+};
+
+const EXTRA_ALIASES = {
+  US: ['USA', 'United States', 'America', 'U.S.', 'U.S.A.'],
+  GB: ['UK', 'U.K.', 'Britain', 'Great Britain', 'England', 'Scotland', 'Wales', 'Northern Ireland'],
+  AE: ['UAE', 'Emirates'],
+  KR: ['Korea', 'South Korea'],
+  KP: ['North Korea'],
+  RU: ['Russian Federation'],
+  CZ: ['Czech Republic'],
+  NL: ['Holland', 'The Netherlands'],
+  MM: ['Burma'],
+  CI: ['Ivory Coast', "Cote d'Ivoire"],
+  CD: ['DRC', 'Democratic Republic of the Congo', 'Zaire'],
+  CG: ['Republic of the Congo', 'Congo-Brazzaville'],
+  TR: ['Turkiye'],
+  SZ: ['Swaziland'],
+  MK: ['Macedonia'],
+  CV: ['Cabo Verde'],
+  TL: ['East Timor'],
+  VN: ['Viet Nam'],
+  LA: ['Lao'],
+  SY: ['Syrian Arab Republic'],
+  IR: ['Islamic Republic of Iran'],
+  VE: ['Bolivarian Republic of Venezuela'],
+  BO: ['Plurinational State of Bolivia'],
+  TZ: ['United Republic of Tanzania'],
+  MD: ['Republic of Moldova'],
+  BN: ['Brunei Darussalam'],
+  FM: ['Federated States of Micronesia'],
+  PS: ['State of Palestine', 'West Bank', 'Gaza'],
+  TW: ['Chinese Taipei', 'Republic of China'],
+  VA: ['Vatican', 'Holy See'],
+  SS: ['South Sudan'],
+  ST: ['Sao Tome and Principe'],
+  BA: ['Bosnia and Herzegovina'],
+  TT: ['Trinidad and Tobago'],
+  KN: ['Saint Kitts and Nevis'],
+  VC: ['Saint Vincent and the Grenadines'],
+  LC: ['Saint Lucia'],
+  AG: ['Antigua and Barbuda'],
+  DO: ['Dominican Republic'],
+  CF: ['Central African Republic'],
+  GQ: ['Equatorial Guinea'],
+  GW: ['Guinea-Bissau'],
+  PG: ['Papua New Guinea'],
+  SB: ['Solomon Islands'],
+  MH: ['Marshall Islands'],
+  NZ: ['Aotearoa'],
+  ZA: ['South Africa', 'RSA'],
+};
+
+// Full ISO 3166-1 alpha-2 names. The 1:110m layer drops micro-states and small
+// territories, so anything missing there still needs a name for search results.
+const FALLBACK_COUNTRY_NAMES = {
+  AD: 'Andorra', AE: 'United Arab Emirates', AF: 'Afghanistan', AG: 'Antigua and Barbuda', AI: 'Anguilla',
+  AL: 'Albania', AM: 'Armenia', AO: 'Angola', AQ: 'Antarctica', AR: 'Argentina', AS: 'American Samoa',
+  AT: 'Austria', AU: 'Australia', AW: 'Aruba', AX: 'Aland Islands', AZ: 'Azerbaijan', BA: 'Bosnia and Herzegovina',
+  BB: 'Barbados', BD: 'Bangladesh', BE: 'Belgium', BF: 'Burkina Faso', BG: 'Bulgaria', BH: 'Bahrain',
+  BI: 'Burundi', BJ: 'Benin', BL: 'Saint Barthelemy', BM: 'Bermuda', BN: 'Brunei', BO: 'Bolivia',
+  BQ: 'Caribbean Netherlands', BR: 'Brazil', BS: 'Bahamas', BT: 'Bhutan', BV: 'Bouvet Island', BW: 'Botswana',
+  BY: 'Belarus', BZ: 'Belize', CA: 'Canada', CC: 'Cocos Islands', CD: 'DR Congo', CF: 'Central African Republic',
+  CG: 'Congo', CH: 'Switzerland', CI: "Cote d'Ivoire", CK: 'Cook Islands', CL: 'Chile', CM: 'Cameroon',
+  CN: 'China', CO: 'Colombia', CR: 'Costa Rica', CU: 'Cuba', CV: 'Cabo Verde', CW: 'Curacao',
+  CX: 'Christmas Island', CY: 'Cyprus', CZ: 'Czechia', DE: 'Germany', DJ: 'Djibouti', DK: 'Denmark',
+  DM: 'Dominica', DO: 'Dominican Republic', DZ: 'Algeria', EC: 'Ecuador', EE: 'Estonia', EG: 'Egypt',
+  EH: 'Western Sahara', ER: 'Eritrea', ES: 'Spain', ET: 'Ethiopia', FI: 'Finland', FJ: 'Fiji',
+  FK: 'Falkland Islands', FM: 'Micronesia', FO: 'Faroe Islands', FR: 'France', GA: 'Gabon',
+  GB: 'United Kingdom', GD: 'Grenada', GE: 'Georgia', GF: 'French Guiana', GG: 'Guernsey', GH: 'Ghana',
+  GI: 'Gibraltar', GL: 'Greenland', GM: 'Gambia', GN: 'Guinea', GP: 'Guadeloupe', GQ: 'Equatorial Guinea',
+  GR: 'Greece', GS: 'South Georgia', GT: 'Guatemala', GU: 'Guam', GW: 'Guinea-Bissau', GY: 'Guyana',
+  HK: 'Hong Kong', HM: 'Heard Island and McDonald Islands', HN: 'Honduras', HR: 'Croatia', HT: 'Haiti',
+  HU: 'Hungary', ID: 'Indonesia', IE: 'Ireland', IL: 'Israel', IM: 'Isle of Man', IN: 'India',
+  IO: 'British Indian Ocean Territory', IQ: 'Iraq', IR: 'Iran', IS: 'Iceland', IT: 'Italy', JE: 'Jersey',
+  JM: 'Jamaica', JO: 'Jordan', JP: 'Japan', KE: 'Kenya', KG: 'Kyrgyzstan', KH: 'Cambodia', KI: 'Kiribati',
+  KM: 'Comoros', KN: 'Saint Kitts and Nevis', KP: 'North Korea', KR: 'South Korea', KW: 'Kuwait',
+  KY: 'Cayman Islands', KZ: 'Kazakhstan', LA: 'Laos', LB: 'Lebanon', LC: 'Saint Lucia', LI: 'Liechtenstein',
+  LK: 'Sri Lanka', LR: 'Liberia', LS: 'Lesotho', LT: 'Lithuania', LU: 'Luxembourg', LV: 'Latvia',
+  LY: 'Libya', MA: 'Morocco', MC: 'Monaco', MD: 'Moldova', ME: 'Montenegro', MF: 'Saint Martin',
+  MG: 'Madagascar', MH: 'Marshall Islands', MK: 'North Macedonia', ML: 'Mali', MM: 'Myanmar', MN: 'Mongolia',
+  MO: 'Macao', MP: 'Northern Mariana Islands', MQ: 'Martinique', MR: 'Mauritania', MS: 'Montserrat',
+  MT: 'Malta', MU: 'Mauritius', MV: 'Maldives', MW: 'Malawi', MX: 'Mexico', MY: 'Malaysia', MZ: 'Mozambique',
+  NA: 'Namibia', NC: 'New Caledonia', NE: 'Niger', NF: 'Norfolk Island', NG: 'Nigeria', NI: 'Nicaragua',
+  NL: 'Netherlands', NO: 'Norway', NP: 'Nepal', NR: 'Nauru', NU: 'Niue', NZ: 'New Zealand', OM: 'Oman',
+  PA: 'Panama', PE: 'Peru', PF: 'French Polynesia', PG: 'Papua New Guinea', PH: 'Philippines', PK: 'Pakistan',
+  PL: 'Poland', PM: 'Saint Pierre and Miquelon', PN: 'Pitcairn Islands', PR: 'Puerto Rico', PS: 'Palestine',
+  PT: 'Portugal', PW: 'Palau', PY: 'Paraguay', QA: 'Qatar', RE: 'Reunion', RO: 'Romania', RS: 'Serbia',
+  RU: 'Russia', RW: 'Rwanda', SA: 'Saudi Arabia', SB: 'Solomon Islands', SC: 'Seychelles', SD: 'Sudan',
+  SE: 'Sweden', SG: 'Singapore', SH: 'Saint Helena', SI: 'Slovenia', SJ: 'Svalbard and Jan Mayen',
+  SK: 'Slovakia', SL: 'Sierra Leone', SM: 'San Marino', SN: 'Senegal', SO: 'Somalia', SR: 'Suriname',
+  SS: 'South Sudan', ST: 'Sao Tome and Principe', SV: 'El Salvador', SX: 'Sint Maarten', SY: 'Syria',
+  SZ: 'Eswatini', TC: 'Turks and Caicos Islands', TD: 'Chad', TF: 'French Southern Territories', TG: 'Togo',
+  TH: 'Thailand', TJ: 'Tajikistan', TK: 'Tokelau', TL: 'Timor-Leste', TM: 'Turkmenistan', TN: 'Tunisia',
+  TO: 'Tonga', TR: 'Turkey', TT: 'Trinidad and Tobago', TV: 'Tuvalu', TW: 'Taiwan', TZ: 'Tanzania',
+  UA: 'Ukraine', UG: 'Uganda', UM: 'United States Minor Outlying Islands', US: 'United States',
+  UY: 'Uruguay', UZ: 'Uzbekistan', VA: 'Vatican City', VC: 'Saint Vincent and the Grenadines',
+  VE: 'Venezuela', VG: 'British Virgin Islands', VI: 'U.S. Virgin Islands', VN: 'Vietnam', VU: 'Vanuatu',
+  WF: 'Wallis and Futuna', WS: 'Samoa', XK: 'Kosovo', YE: 'Yemen', YT: 'Mayotte', ZA: 'South Africa',
+  ZM: 'Zambia', ZW: 'Zimbabwe',
+};
+
+const norm = (s) =>
+  s
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+const round = (n, d) => {
+  const f = 10 ** d;
+  return Math.round(n * f) / f;
+};
+
+async function download(key, url) {
+  await fs.mkdir(cacheDir, { recursive: true });
+  const file = path.join(cacheDir, key);
+  try {
+    return await fs.readFile(file);
+  } catch {}
+  process.stdout.write(`  downloading ${url}\n`);
+  const res = await fetch(url, { redirect: 'follow' });
+  if (!res.ok) throw new Error(`${url} -> HTTP ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  await fs.writeFile(file, buf);
+  return buf;
+}
+
+// Minimal single-entry ZIP reader (GeoNames ships one .txt per archive).
+function unzipFirstEntry(buf) {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= 0 && i > buf.length - 66000; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('zip: end-of-central-directory not found');
+  const count = buf.readUInt16LE(eocd + 10);
+  let off = buf.readUInt32LE(eocd + 16);
+  const entries = [];
+  for (let i = 0; i < count; i++) {
+    if (buf.readUInt32LE(off) !== 0x02014b50) throw new Error('zip: bad central header');
+    entries.push({
+      name: buf.toString('utf8', off + 46, off + 46 + buf.readUInt16LE(off + 28)),
+      method: buf.readUInt16LE(off + 10),
+      compSize: buf.readUInt32LE(off + 20),
+      localOff: buf.readUInt32LE(off + 42),
+    });
+    off += 46 + buf.readUInt16LE(off + 28) + buf.readUInt16LE(off + 30) + buf.readUInt16LE(off + 32);
+  }
+  if (!entries.length) throw new Error('zip: no entries');
+  const e = entries[0];
+  if (buf.readUInt32LE(e.localOff) !== 0x04034b50) throw new Error('zip: bad local header');
+  const start = e.localOff + 30 + buf.readUInt16LE(e.localOff + 26) + buf.readUInt16LE(e.localOff + 28);
+  const data = buf.subarray(start, start + e.compSize);
+  return { name: e.name, data: e.method === 0 ? data : zlib.inflateRawSync(data) };
+}
+
+// Signed area + centroid of a lon/lat ring, longitudes unwrapped so rings that
+// straddle the antimeridian (Russia, Fiji) stay contiguous.
+function ringStats(ring) {
+  const n = ring.length;
+  let lon = ring[0][0];
+  let prev = lon;
+  const xs = [lon];
+  const ys = [ring[0][1]];
+  for (let i = 1; i < n; i++) {
+    let l = ring[i][0];
+    while (l - prev > 180) l -= 360;
+    while (prev - l > 180) l += 360;
+    prev = l;
+    xs.push(l);
+    ys.push(ring[i][1]);
+  }
+  let a2 = 0;
+  let cx = 0;
+  let cy = 0;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const cross = xs[j] * ys[i] - xs[i] * ys[j];
+    a2 += cross;
+    cx += (xs[j] + xs[i]) * cross;
+    cy += (ys[j] + ys[i]) * cross;
+  }
+  if (Math.abs(a2) < 1e-9) {
+    let sx = 0;
+    let sy = 0;
+    for (let i = 0; i < n; i++) {
+      sx += xs[i];
+      sy += ys[i];
+    }
+    return { area: 0, centroid: [sy / n, sx / n] };
+  }
+  const cxLon = cx / (3 * a2);
+  const cyLat = cy / (3 * a2);
+  return { area: Math.abs(a2) / 2, centroid: [cyLat, ((cxLon + 540) % 360) - 180] };
+}
+
+async function buildCountries() {
+  const raw = await download('ne_110m_countries.geojson', SOURCES.countries);
+  const geo = JSON.parse(raw.toString('utf8'));
+  const countries = [];
+  const nameByCode = new Map();
+
+  for (const f of geo.features) {
+    const p = f.properties;
+    let id = p.ISO_A2_EH && p.ISO_A2_EH !== '-99' ? p.ISO_A2_EH : p.ISO_A2;
+    if (!id || id === '-99') id = p.POSTAL;
+    if (!id || id === '-99') continue;
+    const name = p.NAME || p.ADMIN;
+
+    const polys = [];
+    const geometry = f.geometry.type === 'Polygon' ? [f.geometry.coordinates] : f.geometry.coordinates;
+    let best = null;
+    let minLon = 180;
+    let maxLon = -180;
+    let minLat = 90;
+    let maxLat = -90;
+    for (const poly of geometry) {
+      const rings = [];
+      for (const ring of poly) {
+        const pts = [];
+        for (const [lon, lat] of ring) {
+          const x = round(lon, 2);
+          const y = round(lat, 2);
+          const last = pts[pts.length - 1];
+          if (last && last[0] === x && last[1] === y) continue;
+          pts.push([x, y]);
+        }
+        if (pts.length > 2) {
+          const first = pts[0];
+          const last = pts[pts.length - 1];
+          if (first[0] === last[0] && first[1] === last[1]) pts.pop();
+        }
+        if (pts.length < 3) continue;
+        rings.push(pts);
+      }
+      if (!rings.length) continue;
+      for (const pt of rings[0]) {
+        if (pt[0] < minLon) minLon = pt[0];
+        if (pt[0] > maxLon) maxLon = pt[0];
+        if (pt[1] < minLat) minLat = pt[1];
+        if (pt[1] > maxLat) maxLat = pt[1];
+      }
+      const stats = ringStats(rings[0]);
+      if (!best || stats.area > best.area) best = stats;
+      polys.push(rings.map((r) => r.flat()));
+    }
+    if (!polys.length) continue;
+
+    const aliases = new Set(
+      [p.NAME_LONG, p.NAME_SORT, p.ABBREV, p.POSTAL, p.ISO_A3, p.ISO_N3, p.FIPS_10, ...(EXTRA_ALIASES[id] || [])]
+        .filter((s) => s && s !== '-99')
+        .map((s) => String(s).trim())
+        .filter((s) => s.length > 1),
+    );
+    for (const alt of String(p.NAME_ALT || '').split(',')) {
+      const t = alt.trim();
+      if (t.length > 1) aliases.add(t);
+    }
+    aliases.delete(name);
+
+    nameByCode.set(id, name);
+    countries.push({
+      id,
+      name,
+      type: p.TYPE,
+      pop: p.POP_EST || 0,
+      center: [round(best.centroid[0], 2), round(best.centroid[1], 2)],
+      bbox: [minLon, minLat, maxLon, maxLat],
+      aliases: [...aliases].sort(),
+      polys,
+    });
+  }
+
+  for (const [code, name] of Object.entries(FALLBACK_COUNTRY_NAMES)) {
+    if (!nameByCode.has(code)) nameByCode.set(code, name);
+  }
+
+  countries.sort((a, b) => a.name.localeCompare(b.name));
+  return { countries, nameByCode };
+}
+
+async function buildCities(nameByCode) {
+  const zip = await download('cities15000.zip', SOURCES.cities);
+  const { data } = unzipFirstEntry(zip);
+
+  const admin1 = new Map();
+  try {
+    const txt = (await download('admin1CodesASCII.txt', SOURCES.admin1)).toString('utf8');
+    for (const line of txt.split('\n')) {
+      const c = line.split('\t');
+      if (c.length > 1) admin1.set(c[0], c[1]);
+    }
+  } catch (err) {
+    process.stdout.write(`  admin1 lookup unavailable (${err.message}); region names omitted\n`);
+  }
+
+  const cities = [];
+  const markers = [];
+  const missing = new Set();
+
+  for (const line of data.toString('utf8').split('\n')) {
+    if (!line) continue;
+    const c = line.split('\t');
+    if (c.length < 18) continue;
+    const name = c[1];
+    const ascii = c[2] || name;
+    const lat = Number(c[4]);
+    const lon = Number(c[5]);
+    const feature = c[7];
+    const cc = c[8];
+    const pop = Number(c[14]) || 0;
+    const tz = c[17];
+    if (!name || !Number.isFinite(lat) || !Number.isFinite(lon) || !tz || !cc) continue;
+    if (!nameByCode.has(cc)) missing.add(cc);
+    const region = admin1.get(`${cc}.${c[10]}`) || '';
+    const record = {
+      id: Number(c[0]),
+      name,
+      ascii,
+      cc,
+      region,
+      lat: round(lat, 3),
+      lon: round(lon, 3),
+      tz,
+      pop,
+      capital: feature === 'PPLC',
+    };
+    cities.push(record);
+    if (pop >= 1000000 || feature === 'PPLC') markers.push(record);
+  }
+
+  cities.sort((a, b) => b.pop - a.pop);
+  markers.sort((a, b) => b.pop - a.pop);
+
+  if (missing.size) {
+    process.stdout.write(`  note: no country name for codes ${[...missing].sort().join(', ')}\n`);
+  }
+  return { cities, markers };
+}
+
+async function main() {
+  await fs.mkdir(dataDir, { recursive: true });
+  await fs.mkdir(publicDataDir, { recursive: true });
+
+  process.stdout.write('countries\n');
+  const { countries, nameByCode } = await buildCountries();
+
+  process.stdout.write('cities\n');
+  const { cities, markers } = await buildCities(nameByCode);
+
+  // Micro-states and small territories have no polygon at 1:110m. Keep them
+  // searchable by pinning them to their capital (or largest city).
+  const known = new Set(countries.map((c) => c.id));
+  const anchored = new Map();
+  for (const city of cities) {
+    if (known.has(city.cc)) continue;
+    const current = anchored.get(city.cc);
+    if (!current || (city.capital && !current.capital)) anchored.set(city.cc, city);
+  }
+  for (const [code, city] of [...anchored].sort((a, b) => a[1].name.localeCompare(b[1].name))) {
+    countries.push({
+      id: code,
+      name: nameByCode.get(code) || code,
+      type: 'Territory',
+      pop: 0,
+      center: [city.lat, city.lon],
+      bbox: null,
+      aliases: (EXTRA_ALIASES[code] || []).slice(),
+      polys: [],
+    });
+  }
+  countries.sort((a, b) => a.name.localeCompare(b.name));
+
+  await fs.writeFile(
+    path.join(publicDataDir, 'countries.json'),
+    JSON.stringify({ source: 'Natural Earth 1:110m', countries }),
+  );
+
+  await fs.writeFile(
+    path.join(dataDir, 'cities.json'),
+    JSON.stringify({
+      source: 'GeoNames cities15000',
+      countryNames: Object.fromEntries([...nameByCode].sort()),
+      cities,
+    }),
+  );
+  await fs.writeFile(
+    path.join(publicDataDir, 'markers.json'),
+    JSON.stringify({
+      source: 'GeoNames cities15000 (population >= 1M or national capital)',
+      markers: markers.map((m) => [m.name, m.lat, m.lon, m.tz, m.pop, m.cc]),
+    }),
+  );
+
+  const size = async (p) => `${((await fs.stat(p)).size / 1024).toFixed(0)} KiB`;
+  process.stdout.write(
+    `\n${countries.length} countries, ${cities.length} cities, ${markers.length} markers\n` +
+      `  public/data/countries.json ${await size(path.join(publicDataDir, 'countries.json'))}\n` +
+      `  public/data/markers.json   ${await size(path.join(publicDataDir, 'markers.json'))}\n` +
+      `  data/cities.json           ${await size(path.join(dataDir, 'cities.json'))}\n`,
+  );
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

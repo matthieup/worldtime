@@ -1,0 +1,15 @@
+{
+  "name": "worldtime",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Interactive world clock: a rotatable globe with a live day/night terminator, plus city and country search.",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "build-data": "node scripts/build-data.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
