@@ -36,7 +36,22 @@ That downloads Natural Earth and GeoNames into `.cache/` and regenerates:
 | --- | --- |
 | `public/data/countries.json` | country outlines, centroids, search aliases |
 | `public/data/markers.json` | city dots for the globe (population ≥ 1M, or a capital) |
-| `data/cities.json` | full city index used by the search endpoint (server-side only) |
+| `public/data/cities-index.json` | city rows the Cloudflare Worker searches (served as an asset) |
+| `data/cities.json` | full city index used by the local Node server (server-side only) |
+
+## Deploying
+
+The site also runs as a Cloudflare Worker (`worker/index.js`): it answers
+`/api/search` and `/api/country/:id` from the assets, and everything else is
+served straight from `public/`. `lib/search.js` holds the ranking and zone
+logic both hosts use, so local and deployed results match.
+
+```sh
+bunx wrangler deploy      # needs `wrangler login` once
+```
+
+`wrangler.jsonc` binds `public/` as the `ASSETS` asset directory and sends
+`/api/*` to the Worker first.
 
 ## How the globe is drawn
 

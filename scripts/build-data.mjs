@@ -415,12 +415,35 @@ async function main() {
     }),
   );
 
+  // Compact row-per-city index the Cloudflare Worker loads from its assets.
+  await fs.writeFile(
+    path.join(publicDataDir, 'cities-index.json'),
+    JSON.stringify({
+      source: 'GeoNames cities15000',
+      fields: ['id', 'name', 'ascii', 'cc', 'region', 'lat', 'lon', 'tz', 'pop', 'capital'],
+      countryNames: Object.fromEntries([...nameByCode].sort()),
+      cities: cities.map((c) => [
+        c.id,
+        c.name,
+        c.ascii === c.name ? '' : c.ascii,
+        c.cc,
+        c.region,
+        c.lat,
+        c.lon,
+        c.tz,
+        c.pop,
+        c.capital ? 1 : 0,
+      ]),
+    }),
+  );
+
   const size = async (p) => `${((await fs.stat(p)).size / 1024).toFixed(0)} KiB`;
   process.stdout.write(
     `\n${countries.length} countries, ${cities.length} cities, ${markers.length} markers\n` +
-      `  public/data/countries.json ${await size(path.join(publicDataDir, 'countries.json'))}\n` +
-      `  public/data/markers.json   ${await size(path.join(publicDataDir, 'markers.json'))}\n` +
-      `  data/cities.json           ${await size(path.join(dataDir, 'cities.json'))}\n`,
+      `  public/data/countries.json     ${await size(path.join(publicDataDir, 'countries.json'))}\n` +
+      `  public/data/markers.json       ${await size(path.join(publicDataDir, 'markers.json'))}\n` +
+      `  public/data/cities-index.json  ${await size(path.join(publicDataDir, 'cities-index.json'))}\n` +
+      `  data/cities.json               ${await size(path.join(dataDir, 'cities.json'))}\n`,
   );
 }
 
