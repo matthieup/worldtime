@@ -285,6 +285,16 @@ function dayPill(lat, lon, tz) {
   return pill;
 }
 
+/** Google Maps' URL API with a coordinate query — no key, opens the app on phones. */
+function mapsLink(lat, lon) {
+  const link = el('a', 'maps-link', 'Open in Google Maps');
+  link.href = `https://www.google.com/maps/search/?api=1&query=${lat},${lon}`;
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.title = `${lat}, ${lon}`;
+  return link;
+}
+
 function renderCards() {
   cardsEl.replaceChildren();
   const sel = state.selection;
@@ -319,6 +329,7 @@ function renderCards() {
     pills.append(offset);
     if (c.region) pills.append(el('span', 'pill', c.region));
     card.append(pills);
+    card.append(mapsLink(c.lat, c.lon));
 
     cardsEl.append(card);
     return;
@@ -342,6 +353,7 @@ function renderCards() {
       `${zoneCount} time ${zoneCount === 1 ? 'zone' : 'zones'} · ${info.cityCount} cities in the database`,
     ),
   );
+  if (country?.center) card.append(mapsLink(country.center[0], country.center[1]));
 
   const list = el('ul', 'zones');
   for (const zone of info.zones) {
